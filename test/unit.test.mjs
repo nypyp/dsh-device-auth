@@ -6,9 +6,11 @@
  * Run: node --test plugins/dsh-device-auth/test/unit.test.mjs
  */
 import assert from 'node:assert/strict'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 
 import {
@@ -21,6 +23,7 @@ import {
   readStoreFile,
   revokeAllDevices,
   revokeDevice,
+  resolveStorePath,
   withStoreLock,
   writeStoreFile,
   hashToken,
@@ -420,4 +423,91 @@ test('wrapper: requires a store path', () => {
   const { connection } = fakeConnection()
   const { ctx } = fakeCtx(connection)
   assert.throws(() => apply(ctx, {}), /storePath/u)
+})
+
+/**
+ * Run `fn` with `DSH_HOME` set to `value` (deleted when `value` is undefined),
+ * restoring the previous value afterwards so no test leaks the environment
+ * variable into another.
+ */
+function withDshHome(value, fn) {
+  const had = Object.prototype.hasOwnProperty.call(process.env, 'DSH_HOME')
+  const previous = process.env.DSH_HOME
+  try {
+    if (value === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = value
+    return fn()
+  } finally {
+    if (had) process.env.DSH_HOME = previous
+    else delete process.env.DSH_HOME
+  }
+}
+
+const defaultStorePath = () => join(homedir(), '.dsh', 'remote-auth.json')
+
+test('store path: unset DSH_HOME falls back to ~/.dsh instead of throwing', () => {
+  withDshHome(undefined, () => {
+    assert.equal(resolveStorePath(), defaultStorePath())
+  })
+})
+
+test('store path: empty and whitespace-only DSH_HOME fall back to ~/.dsh', () => {
+  for (const value of ['', '   ', '\t\n']) {
+    withDshHome(value, () => {
+      assert.equal(resolveStorePath(), defaultStorePath())
+    })
+  }
+})
+
+test('store path: a valid DSH_HOME is used as-is', () => {
+  withDshHome('/tmp/dsh-device-auth-home', () => {
+    assert.equal(resolveStorePath(), join('/tmp/dsh-device-auth-home', 'remote-auth.json'))
+  })
+})
+
+test('store path: spaces inside a valid DSH_HOME are preserved', () => {
+  withDshHome('/tmp/dsh device auth home', () => {
+    assert.equal(resolveStorePath(), join('/tmp/dsh device auth home', 'remote-auth.json'))
+  })
+})
+
+test('store path: surrounding whitespace in a valid DSH_HOME is not trimmed', () => {
+  withDshHome(' /tmp/dsh-device-auth-padded ', () => {
+    assert.equal(resolveStorePath(), join(' /tmp/dsh-device-auth-padded ', 'remote-auth.json'))
+  })
+})
+
+test('store path: explicit --store wins over DSH_HOME', () => {
+  withDshHome('/tmp/dsh-device-auth-home', () => {
+    assert.equal(resolveStorePath('/tmp/dsh-device-auth-explicit/device store.json'), resolve('/tmp/dsh-device-auth-explicit/device store.json'))
+  })
+})
+
+test('CLI: unset DSH_HOME uses an isolated home and never reads a production store', () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-device-auth-cli-'))
+  try {
+    const dshDir = join(home, '.dsh')
+    mkdirSync(dshDir, { mode: 0o700 })
+    const storePath = join(dshDir, 'remote-auth.json')
+    const { store } = readStoreFile(storePath)
+    mintDevice(store, 'isolated-device', {})
+    writeStoreFile(storePath, store)
+
+    // Point every home variable a supported OS may consult at the isolated dir,
+    // so the CLI cannot fall back to the real user's device table.
+    const env = { ...process.env, HOME: home, USERPROFILE: home }
+    delete env.DSH_HOME
+    const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))
+    const cli = join(repoRoot, 'bin', 'dsh-auth.mjs')
+    const result = spawnSync(process.execPath, [cli, 'list', '--json'], { env, encoding: 'utf8' })
+    assert.equal(result.status, 0, `dsh-auth list failed: ${result.stderr}`)
+    const parsed = JSON.parse(result.stdout)
+    assert.deepEqual(
+      parsed.devices.map((device) => device.label),
+      ['isolated-device'],
+      'the CLI must resolve its store under the isolated HOME, not the production home',
+    )
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
 })
